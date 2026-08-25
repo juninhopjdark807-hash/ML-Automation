@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import hashlib
 import json
@@ -8,18 +9,21 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from PIL import Image
 from urllib.parse import urlparse
 
-from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
+from PIL import Image
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import async_playwright
+
+from runtime_status import RuntimeStatusReporter
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
-COLLECTED_JSON = DATA_DIR / "collected" / "coleta_teste.json"
+COLLECTED_JSON = DATA_DIR / "collected" / "coleta_produtos.json"
 DB_PATH = DATA_DIR / "pinterest_queue.db"
 BROWSER_DIR = DATA_DIR / "pinterest_browser"
 LOG_DIR = DATA_DIR / "logs"
-SCRIPT_VERSION = "PINTEST-2026-08-24-STATIC-TAGS-V8"
+SCRIPT_VERSION = "PINTEREST-DRAFT-CREATOR-2026-08-25-LIMIT-50-V9"
 
 # ============================================================
 # TAGS PADRÃO
@@ -36,6 +40,56 @@ DEFAULT_PIN_TAGS = [
 ]
 MIN_IMAGE_WIDTH = 200
 MIN_IMAGE_HEIGHT = 300
+PINTEREST_DRAFT_LIMIT = 50
+DEFAULT_MAX_DRAFTS = 50
+DEFAULT_LOGIN_TIMEOUT_SECONDS = 300
+
+
+def validate_draft_limit(value: int | str) -> int:
+    number = int(value)
+    if not 1 <= number <= PINTEREST_DRAFT_LIMIT:
+        raise ValueError(
+            f"A quantidade de rascunhos deve ficar entre 1 e {PINTEREST_DRAFT_LIMIT}."
+        )
+    return number
+
+
+def draft_limit_argument(value: str) -> int:
+    try:
+        return validate_draft_limit(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Cria rascunhos no Pinterest sem publicá-los.",
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=("run", "status"),
+        default="run",
+    )
+    parser.add_argument(
+        "--max-drafts",
+        type=draft_limit_argument,
+        default=DEFAULT_MAX_DRAFTS,
+        help=f"Máximo por execução; limite absoluto: {PINTEREST_DRAFT_LIMIT}.",
+    )
+    parser.add_argument(
+        "--board",
+        default="",
+        help="Nome exato da pasta/board. Vazio mantém a seleção atual.",
+    )
+    parser.add_argument(
+        "--login-timeout",
+        type=int,
+        default=DEFAULT_LOGIN_TIMEOUT_SECONDS,
+        help="Segundos para aguardar login manual no navegador visível.",
+    )
+    return parser.parse_args()
+
 
 STATUS_READY = "READY"
 STATUS_STARTING = "STARTING"
@@ -45,6 +99,7 @@ STATUS_DRAFT_SAVED = "DRAFT_SAVED"
 STATUS_DONE = "DONE"
 STATUS_RETRY = "RETRY"
 STATUS_SKIPPED = "SKIPPED"
+STATUS_REVIEW_REQUIRED = "REVIEW_REQUIRED"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -94,7 +149,7 @@ def load_collected():
 
     data = json.loads(COLLECTED_JSON.read_text(encoding="utf-8"))
     if not isinstance(data, list):
-        raise ValueError("coleta_teste.json precisa conter uma lista.")
+        raise ValueError("coleta_produtos.json precisa conter uma lista.")
 
     return data
 
@@ -188,6 +243,46 @@ def next_item(conn):
         LIMIT 1
     """).fetchone()
 
+
+def count_ready_items(conn) -> int:
+    return int(
+        conn.execute("SELECT COUNT(*) FROM pins WHERE status='READY'").fetchone()[0]
+    )
+
+
+def queue_counts(conn) -> dict[str, int]:
+    rows = conn.execute(
+        "SELECT status, COUNT(*) total FROM pins GROUP BY status"
+    ).fetchall()
+    return {str(row["status"]): int(row["total"]) for row in rows}
+
+
+def isolate_interrupted_items(conn) -> int:
+    """Evita duplicar Pins cujo estado remoto ficou incerto após interrupção."""
+    interrupted = (STATUS_STARTING, STATUS_IMAGE_LOADED, STATUS_FIELDS_VALIDATED)
+    placeholders = ",".join("?" for _ in interrupted)
+    rows = conn.execute(
+        f"SELECT id, status FROM pins WHERE status IN ({placeholders})",
+        interrupted,
+    ).fetchall()
+    for row in rows:
+        conn.execute(
+            """
+            UPDATE pins
+            SET status=?, last_error=?, updated_at=?
+            WHERE id=?
+            """,
+            (
+                STATUS_REVIEW_REQUIRED,
+                f"Execução interrompida no estado {row['status']}; verifique o Pinterest antes de recriar.",
+                now(),
+                row["id"],
+            ),
+        )
+    conn.commit()
+    return len(rows)
+
+
 def set_status(conn, pin_id, status, error=None, saved_at=None):
     conn.execute("""
         UPDATE pins
@@ -198,9 +293,6 @@ def set_status(conn, pin_id, status, error=None, saved_at=None):
         WHERE id=?
     """, (status, error, saved_at, now(), pin_id))
     conn.commit()
-
-def get_text_locator(page, text: str):
-    return page.get_by_text(text, exact=True).first
 
 async def _visible_click(page, loc, description, timeout=8000):
     """Clica somente se o locator realmente estiver visível e habilitado."""
@@ -229,7 +321,7 @@ async def _diagnose_pinterest(page, reason: str):
         screenshot = None
 
     try:
-        await html.write_text(await page.content(), encoding="utf-8")
+        html.write_text(await page.content(), encoding="utf-8")
     except Exception:
         html = None
 
@@ -254,6 +346,21 @@ async def _diagnose_pinterest(page, reason: str):
         logging.error("HTML: %s", html)
 
 
+async def pin_editor_is_ready(page) -> bool:
+    """Detecta o editor aberto, inclusive após o clique em Criar novo."""
+    try:
+        if await page.locator('input[type="file"]').count():
+            return True
+        if "pin-creation" in (page.url or "").lower():
+            return True
+        title = page.locator(
+            'input[placeholder*="título" i], input[placeholder*="title" i]'
+        ).first
+        return await title.is_visible(timeout=700)
+    except Exception:
+        return False
+
+
 async def click_create_pin(page):
     """
     Localiza o menu Criar de forma tolerante à variação do DOM do Pinterest.
@@ -261,6 +368,10 @@ async def click_create_pin(page):
     Para conta Business, o fluxo oficial é:
     Criar -> Criar Pin.
     """
+
+    if await pin_editor_is_ready(page):
+        logging.info("Editor de Pin já está aberto; reutilizando a tela atual.")
+        return
 
     # Primeiro garantimos que estamos em uma página estável do Pinterest.
     if "pinterest.com" not in page.url:
@@ -707,6 +818,67 @@ async def fill_default_tags(page):
     )
 
 
+async def select_board(page, board_name: str) -> None:
+    """Seleciona a pasta configurada sem depender de uma única versão da UI."""
+    board_name = board_name.strip()
+    if not board_name:
+        logging.info("Pasta não configurada; mantendo a seleção atual do Pinterest.")
+        return
+
+    current = page.get_by_text(board_name, exact=True)
+    try:
+        if await current.first.is_visible(timeout=700):
+            logging.info("Pasta já visível/selecionada: %s", board_name)
+            return
+    except Exception:
+        pass
+
+    selectors = [
+        page.locator('[data-test-id*="board" i]').first,
+        page.get_by_role(
+            "button",
+            name=re.compile(r"selecionar pasta|escolher pasta|pasta|board", re.I),
+        ).first,
+        page.get_by_text(
+            re.compile(r"selecionar pasta|escolher pasta", re.I)
+        ).first,
+    ]
+    opened = False
+    for candidate in selectors:
+        if await _visible_click(page, candidate, "seletor de pasta", timeout=2500):
+            opened = True
+            break
+    if not opened:
+        await _diagnose_pinterest(page, f"Seletor da pasta {board_name!r} não encontrado.")
+        raise RuntimeError(f"Não foi possível abrir o seletor da pasta {board_name!r}.")
+
+    search_candidates = [
+        page.locator('input[placeholder*="pesquisar" i]').first,
+        page.locator('input[placeholder*="buscar" i]').first,
+        page.locator('input[placeholder*="search" i]').first,
+    ]
+    for search in search_candidates:
+        try:
+            if await search.is_visible(timeout=500):
+                await search.fill(board_name)
+                break
+        except Exception:
+            continue
+
+    options = [
+        page.get_by_role("option", name=board_name, exact=True).first,
+        page.get_by_role("button", name=board_name, exact=True).first,
+        page.get_by_text(board_name, exact=True).last,
+    ]
+    for option in options:
+        if await _visible_click(page, option, f"pasta {board_name}", timeout=4000):
+            logging.info("Pasta selecionada: %s", board_name)
+            return
+
+    await _diagnose_pinterest(page, f"Pasta {board_name!r} não localizada na lista.")
+    raise RuntimeError(f"Pasta do Pinterest não encontrada: {board_name}")
+
+
 async def fill_and_validate(page, item):
     title = await find_title_input(page)
     await title.fill(item["title"])
@@ -750,25 +922,105 @@ async def fill_and_validate(page, item):
     await fill_default_tags(page)
 
 async def wait_for_saved(page):
-    await page.get_by_text(
-        "As alterações foram armazenadas.", exact=True
-    ).wait_for(state="visible", timeout=30000)
+    candidates = [
+        page.get_by_text("As alterações foram armazenadas.", exact=True).first,
+        page.get_by_text(re.compile(r"alterações (foram )?salvas", re.I)).first,
+        page.get_by_text(re.compile(r"changes (were )?saved", re.I)).first,
+    ]
+    deadline = asyncio.get_running_loop().time() + 30
+    while asyncio.get_running_loop().time() < deadline:
+        for candidate in candidates:
+            try:
+                if await candidate.is_visible(timeout=300):
+                    return
+            except Exception:
+                continue
+        await page.wait_for_timeout(300)
+    await _diagnose_pinterest(page, "Confirmação de autosave do rascunho não apareceu.")
+    raise RuntimeError("Pinterest: rascunho não apresentou confirmação de autosave.")
 
 async def click_new(page):
-    novo = get_text_locator(page, "Criar novo")
-    await novo.wait_for(state="visible", timeout=10000)
-    await novo.click()
+    candidates = [
+        page.get_by_role(
+            "button",
+            name=re.compile(r"^criar novo$|^create new$", re.I),
+        ).first,
+        page.get_by_text(
+            re.compile(r"^criar novo$|^create new$", re.I)
+        ).first,
+    ]
+    clicked = False
+    for candidate in candidates:
+        if await _visible_click(page, candidate, "Criar novo", timeout=5_000):
+            clicked = True
+            break
+    if not clicked:
+        await _diagnose_pinterest(page, "Botão Criar novo não localizado.")
+        raise RuntimeError("Pinterest: botão Criar novo não localizado.")
 
-    await page.get_by_text("Criar Pin", exact=True).wait_for(
-        state="visible", timeout=15000
+    deadline = asyncio.get_running_loop().time() + 15
+    while asyncio.get_running_loop().time() < deadline:
+        if await pin_editor_is_ready(page):
+            return
+        await page.wait_for_timeout(250)
+    await _diagnose_pinterest(page, "Novo editor não ficou disponível após Criar novo.")
+    raise RuntimeError("Pinterest: novo editor não ficou disponível.")
+
+async def wait_for_pinterest_login(
+    page,
+    reporter: RuntimeStatusReporter,
+    timeout_seconds: int,
+) -> None:
+    deadline = asyncio.get_running_loop().time() + max(1, timeout_seconds)
+    while asyncio.get_running_loop().time() < deadline:
+        path = urlparse(page.url or "").path.lower()
+        login_visible = False
+        for selector in (
+            "input[type='password']",
+            "form[action*='login' i]",
+            "input[autocomplete='username']",
+            "a[href*='/login']",
+            "text=/entrar no pinterest|fazer login/i",
+        ):
+            try:
+                if await page.locator(selector).first.is_visible(timeout=300):
+                    login_visible = True
+                    break
+            except Exception:
+                continue
+        if "/login" not in path and not login_visible:
+            reporter.update(
+                state="RUNNING",
+                phase="QUEUE",
+                message="Sessão do Pinterest disponível.",
+                current_url=page.url,
+            )
+            return
+        reporter.update(
+            state="WAITING_LOGIN",
+            phase="LOGIN",
+            message="Faça login na janela do Pinterest; a automação continuará sozinha.",
+            current_url=page.url,
+        )
+        await page.wait_for_timeout(1_000)
+    raise RuntimeError(
+        f"Login do Pinterest não concluído em {timeout_seconds} segundos. URL={page.url}"
     )
 
-async def process_item(page, conn, item):
+
+async def process_item(
+    page,
+    conn,
+    item,
+    board_name: str = "",
+    create_next: bool = True,
+    reporter: RuntimeStatusReporter | None = None,
+) -> bool:
     """
     Processa UM produto.
 
-    Erros de validação/associação são tratados pelo run() e o item
-    é marcado como SKIPPED para impedir loops infinitos.
+    Erros de validação/associação são tratados pelo run(). Retorna True
+    somente quando o rascunho foi salvo e um novo editor ficou disponível.
     """
     image = Path(item["image_path"])
 
@@ -785,6 +1037,15 @@ async def process_item(page, conn, item):
 
     logging.info("[%s] %s", item["id"], item["title"])
     set_status(conn, item["id"], STATUS_STARTING)
+    if reporter is not None:
+        reporter.update(
+            state="RUNNING",
+            phase="STARTING_PIN",
+            message=f"Preparando: {item['title']}",
+            current_pin_id=item["id"],
+            current_product=item["title"],
+            current_url=item["source_url"],
+        )
 
     # Última barreira antes do upload: validar dimensão real do arquivo.
     # Se for menor que 200x300, o item falha e o run() o pula.
@@ -793,139 +1054,269 @@ async def process_item(page, conn, item):
     await click_create_pin(page)
     await upload_exact_image(page, image)
     set_status(conn, item["id"], STATUS_IMAGE_LOADED)
+    if reporter is not None:
+        reporter.update(phase="IMAGE_LOADED", message="Imagem enviada ao Pinterest.")
 
     await fill_and_validate(page, item)
+    await select_board(page, board_name)
     set_status(conn, item["id"], STATUS_FIELDS_VALIDATED)
+    if reporter is not None:
+        reporter.update(
+            phase="FIELDS_VALIDATED",
+            message="Título, descrição, link e pasta validados.",
+            board=board_name,
+        )
 
     await wait_for_saved(page)
     set_status(conn, item["id"], STATUS_DRAFT_SAVED, saved_at=now())
+    if reporter is not None:
+        reporter.update(phase="DRAFT_SAVED", message="Rascunho confirmado.")
 
-    await click_new(page)
-    set_status(conn, item["id"], STATUS_DONE)
+    if create_next:
+        try:
+            await click_new(page)
+        except Exception as exc:
+            # O rascunho já existe; jamais substituímos esse estado por SKIPPED.
+            set_status(
+                conn,
+                item["id"],
+                STATUS_DRAFT_SAVED,
+                error=f"Criar novo falhou: {type(exc).__name__}: {exc}",
+            )
+            if reporter is not None:
+                reporter.update(
+                    message="Rascunho salvo, mas Criar novo falhou.",
+                    last_error=f"{type(exc).__name__}: {exc}",
+                )
+            logging.exception("[%s] Rascunho salvo; Criar novo falhou.", item["id"])
+            return False
+        set_status(conn, item["id"], STATUS_DONE)
 
     logging.info("[%s] RASCUNHO CONFIRMADO", item["id"])
-    return True
+    return create_next
 
-async def run():
+async def run(
+    max_drafts: int = DEFAULT_MAX_DRAFTS,
+    board_name: str = "",
+    login_timeout: int = DEFAULT_LOGIN_TIMEOUT_SECONDS,
+) -> None:
+    max_drafts = validate_draft_limit(max_drafts)
+    reporter = RuntimeStatusReporter("pinterest")
+    reporter.update(
+        state="STARTING",
+        phase="IMPORT_QUEUE",
+        message="Carregando produtos coletados.",
+        max_drafts=max_drafts,
+        attempts=0,
+        drafts_saved=0,
+        board=board_name,
+        last_error=None,
+    )
+
     conn = db()
-    items = load_collected()
-    import_queue(conn, items)
-
-    logging.info("SCRIPT_VERSION: %s", SCRIPT_VERSION)
-    logging.info("Arquivo carregado: %s", COLLECTED_JSON)
-    logging.info("Produtos encontrados: %d", len(items))
-
+    attempts = 0
+    drafts_saved = 0
     failures = []
-
-    async with async_playwright() as p:
-        context = await p.chromium.launch_persistent_context(
-            user_data_dir=str(BROWSER_DIR),
-            headless=False,
-            viewport={"width": 1600, "height": 900},
-            locale="pt-BR",
+    finish_reason = "QUEUE_COMPLETE"
+    try:
+        items = load_collected()
+        import_queue(conn, items)
+        interrupted_items = isolate_interrupted_items(conn)
+        counts = queue_counts(conn)
+        reporter.update(
+            phase="OPENING_BROWSER",
+            message="Abrindo o Pinterest.",
+            products_imported=len(items),
+            queue_counts=counts,
+            ready_items=counts.get(STATUS_READY, 0),
+            review_required=counts.get(STATUS_REVIEW_REQUIRED, 0),
+            interrupted_items=interrupted_items,
         )
 
-        page = context.pages[0] if context.pages else await context.new_page()
-        await page.goto("https://www.pinterest.com/", wait_until="domcontentloaded")
+        logging.info("SCRIPT_VERSION: %s", SCRIPT_VERSION)
+        logging.info("Arquivo carregado: %s", COLLECTED_JSON)
+        logging.info("Produtos encontrados: %d", len(items))
+        logging.info("Limite de rascunhos nesta execução: %d", max_drafts)
 
-        input(
-            "\nFaça login no Pinterest, se necessário. "
-            "Quando estiver na página inicial, pressione ENTER aqui...\n"
-        )
-
-        while True:
-            item = next_item(conn)
-            if not item:
-                logging.info("FILA CONCLUÍDA.")
-                break
-
-            try:
-                await process_item(page, conn, item)
-
-            except Exception as exc:
-                # IMPORTANTE: erro em um produto NÃO interrompe a fila.
-                # O item é marcado como SKIPPED para nunca ser selecionado
-                # novamente automaticamente nesta execução.
-                error_text = f"{type(exc).__name__}: {exc}"
-
-                logging.exception(
-                    "[%s] ERRO — item será pulado e a fila continuará.",
-                    item["id"],
-                )
-
-                set_status(
-                    conn,
-                    item["id"],
-                    STATUS_SKIPPED,
-                    error=error_text,
-                )
-
-                if "Imagem muito pequena para o Pinterest" in error_text:
-                    failure_stage = "imagem"
-                elif "Imagem não encontrada" in error_text:
-                    failure_stage = "imagem"
-                elif "imagem" in error_text.lower():
-                    failure_stage = "imagem"
-                else:
-                    failure_stage = "processamento"
-
-                failures.append({
-                    "id": item["id"],
-                    "title": item["title"],
-                    "stage": failure_stage,
-                    "error": error_text,
-                })
-
-                # Tenta recuperar a página para o próximo item.
-                try:
-                    await page.goto(
-                        "https://www.pinterest.com/",
-                        wait_until="domcontentloaded",
-                        timeout=30000,
-                    )
-                    await page.wait_for_timeout(1000)
-                except Exception as recovery_error:
-                    recovery_text = (
-                        f"{type(recovery_error).__name__}: "
-                        f"{recovery_error}"
-                    )
-                    logging.error(
-                        "Falha ao recuperar a página após item %s: %s",
-                        item["id"],
-                        recovery_text,
-                    )
-
-                    # Se a página não puder ser recuperada, aí sim
-                    # interrompemos para evitar uma sequência de associações
-                    # potencialmente incorretas.
-                    break
-
-        # Relatório final da execução.
-        logging.info("=" * 60)
-        logging.info("RESUMO FINAL DO PROCESSAMENTO")
-
-        if failures:
-            logging.info(
-                "Itens com erro/pulados: %d",
-                len(failures),
+        async with async_playwright() as playwright:
+            context = await playwright.chromium.launch_persistent_context(
+                user_data_dir=str(BROWSER_DIR),
+                headless=False,
+                viewport={"width": 1600, "height": 900},
+                locale="pt-BR",
             )
-
-            for failure in failures:
-                logging.info(
-                    "ERRO | ID=%s | %s | etapa=%s | %s",
-                    failure["id"],
-                    failure["title"],
-                    failure["stage"],
-                    failure["error"],
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto(
+                    "https://www.pinterest.com/",
+                    wait_until="domcontentloaded",
+                    timeout=30_000,
                 )
-        else:
-            logging.info("Nenhum item apresentou erro.")
+                await wait_for_pinterest_login(page, reporter, login_timeout)
 
-        logging.info("=" * 60)
+                while attempts < max_drafts:
+                    item = next_item(conn)
+                    if not item:
+                        finish_reason = "QUEUE_COMPLETE"
+                        logging.info("FILA CONCLUÍDA.")
+                        break
 
-        await context.close()
+                    ready_before = count_ready_items(conn)
+                    attempts += 1
+                    create_next = attempts < max_drafts and ready_before > 1
+                    reporter.update(
+                        state="RUNNING",
+                        phase="PROCESSING_PIN",
+                        message=f"Processando rascunho {attempts}/{max_drafts}.",
+                        attempts=attempts,
+                        drafts_saved=drafts_saved,
+                        current_pin_id=item["id"],
+                        current_product=item["title"],
+                        current_url=item["source_url"],
+                        ready_items=ready_before,
+                    )
 
-    conn.close()
+                    try:
+                        can_continue = await process_item(
+                            page,
+                            conn,
+                            item,
+                            board_name=board_name,
+                            create_next=create_next,
+                            reporter=reporter,
+                        )
+                        drafts_saved += 1
+                        counts = queue_counts(conn)
+                        reporter.update(
+                            attempts=attempts,
+                            drafts_saved=drafts_saved,
+                            queue_counts=counts,
+                            ready_items=counts.get(STATUS_READY, 0),
+                            last_saved_pin_id=item["id"],
+                            last_product=item["title"],
+                            last_error=None,
+                        )
+
+                        if not create_next:
+                            finish_reason = (
+                                "LIMIT_REACHED"
+                                if attempts >= max_drafts
+                                else "QUEUE_COMPLETE"
+                            )
+                            break
+                        if not can_continue:
+                            finish_reason = "CREATE_NEW_FAILED"
+                            break
+
+                    except Exception as exc:
+                        error_text = f"{type(exc).__name__}: {exc}"
+                        current = conn.execute(
+                            "SELECT status FROM pins WHERE id=?",
+                            (item["id"],),
+                        ).fetchone()
+                        current_status = current["status"] if current else None
+                        if current_status not in {STATUS_DRAFT_SAVED, STATUS_DONE}:
+                            set_status(
+                                conn,
+                                item["id"],
+                                STATUS_SKIPPED,
+                                error=error_text,
+                            )
+
+                        logging.exception(
+                            "[%s] ERRO — item será isolado e a fila continuará.",
+                            item["id"],
+                        )
+                        failure_stage = (
+                            "imagem" if "imagem" in error_text.lower() else "processamento"
+                        )
+                        failures.append({
+                            "id": item["id"],
+                            "title": item["title"],
+                            "stage": failure_stage,
+                            "error": error_text,
+                        })
+                        counts = queue_counts(conn)
+                        reporter.update(
+                            phase="ITEM_ERROR",
+                            message="Produto com erro isolado; tentando continuar.",
+                            attempts=attempts,
+                            drafts_saved=drafts_saved,
+                            queue_counts=counts,
+                            ready_items=counts.get(STATUS_READY, 0),
+                            last_error=error_text,
+                        )
+
+                        if attempts >= max_drafts:
+                            finish_reason = "LIMIT_REACHED"
+                            break
+
+                        try:
+                            await page.goto(
+                                "https://www.pinterest.com/",
+                                wait_until="domcontentloaded",
+                                timeout=30_000,
+                            )
+                            await wait_for_pinterest_login(
+                                page,
+                                reporter,
+                                login_timeout,
+                            )
+                        except Exception as recovery_error:
+                            recovery_text = (
+                                f"{type(recovery_error).__name__}: {recovery_error}"
+                            )
+                            logging.error(
+                                "Falha ao recuperar a página após item %s: %s",
+                                item["id"],
+                                recovery_text,
+                            )
+                            reporter.update(
+                                state="ERROR",
+                                phase="RECOVERY_FAILED",
+                                message="Não foi possível recuperar o Pinterest.",
+                                last_error=recovery_text,
+                            )
+                            finish_reason = "RECOVERY_FAILED"
+                            break
+                else:
+                    finish_reason = "LIMIT_REACHED"
+
+                logging.info("=" * 60)
+                logging.info("RESUMO FINAL DO PROCESSAMENTO")
+                logging.info("Tentativas: %d/%d", attempts, max_drafts)
+                logging.info("Rascunhos confirmados: %d", drafts_saved)
+                logging.info("Motivo: %s", finish_reason)
+                for failure in failures:
+                    logging.info(
+                        "ERRO | ID=%s | %s | etapa=%s | %s",
+                        failure["id"],
+                        failure["title"],
+                        failure["stage"],
+                        failure["error"],
+                    )
+                logging.info("=" * 60)
+            finally:
+                await context.close()
+
+        counts = queue_counts(conn)
+        reporter.update(
+            state="COMPLETED" if finish_reason != "RECOVERY_FAILED" else "ERROR",
+            phase="FINISHED",
+            message=f"Pinterest encerrado: {finish_reason}.",
+            finish_reason=finish_reason,
+            attempts=attempts,
+            drafts_saved=drafts_saved,
+            failures=len(failures),
+            queue_counts=counts,
+            ready_items=counts.get(STATUS_READY, 0),
+            current_pin_id=None,
+            current_product=None,
+            current_url=None,
+        )
+    finally:
+        conn.close()
+
 
 def status():
     conn = db()
@@ -943,9 +1334,32 @@ def status():
     conn.close()
 
 if __name__ == "__main__":
-    import sys
-
-    if len(sys.argv) > 1 and sys.argv[1].lower() == "status":
+    arguments = parse_arguments()
+    if arguments.command == "status":
         status()
     else:
-        asyncio.run(run())
+        try:
+            asyncio.run(
+                run(
+                    max_drafts=arguments.max_drafts,
+                    board_name=arguments.board,
+                    login_timeout=arguments.login_timeout,
+                )
+            )
+        except KeyboardInterrupt:
+            RuntimeStatusReporter("pinterest").update(
+                state="STOPPED",
+                phase="INTERRUPTED",
+                message="Processamento interrompido pelo usuário.",
+            )
+            print("\n[AVISO] Processamento do Pinterest interrompido.")
+        except Exception as exc:
+            error_message = f"{type(exc).__name__}: {exc}"
+            RuntimeStatusReporter("pinterest").update(
+                state="ERROR",
+                phase="FAILED",
+                message="Processamento do Pinterest encerrado com erro.",
+                last_error=error_message,
+            )
+            print(f"\n[ERRO] Pinterest: {error_message}")
+            raise

@@ -30,6 +30,15 @@ if errorlevel 1 (
     exit /b 1
 )
 
+python -c "import tkinter" >nul 2>&1
+if errorlevel 1 (
+    echo.
+    echo ERRO: o suporte Tkinter nao esta disponivel nesta instalacao do Python.
+    echo Reinstale o Python oficial para Windows incluindo Tcl/Tk e IDLE.
+    pause
+    exit /b 1
+)
+
 echo.
 echo [2/5] Criando ambiente virtual...
 if not exist ".venv\Scripts\python.exe" (
@@ -77,25 +86,20 @@ echo [4.5/5] Instalando Chromium do Playwright...
 ".venv\Scripts\python.exe" -m playwright install chromium
 if errorlevel 1 (
     echo.
-    echo AVISO: nao foi possivel instalar o Chromium automaticamente.
-    echo O aplicativo principal continuara disponivel, mas os testes Playwright exigirao uma instalacao posterior.
-)
-if errorlevel 1 (
-    echo.
-    echo ERRO: falha ao instalar as dependencias.
-    echo.
-    echo Verifique sua conexao com a internet e tente novamente.
+    echo ERRO: nao foi possivel instalar o Chromium do Playwright.
+    echo O coletor e o criador de rascunhos dependem desse navegador.
+    echo Verifique sua conexao e tente novamente.
     pause
     exit /b 1
 )
 
 echo.
 echo [5/5] Inicializando banco de dados...
-".venv\Scripts\python.exe" -c "from src.database import init_db; init_db(); print('Banco inicializado com sucesso.')"
+".venv\Scripts\python.exe" -c "from pinterest_draft_creator import db; c=db(); c.close(); print('Banco da fila Pinterest inicializado com sucesso.')"
 if errorlevel 1 (
     echo.
     echo AVISO: nao foi possivel inicializar o banco automaticamente.
-    echo O aplicativo tentara inicializa-lo ao iniciar.
+    echo O coletor do Mercado Livre continua disponivel normalmente.
 )
 
 echo.
@@ -107,9 +111,13 @@ echo Ambiente virtual: .venv
 echo Dependencias:     instaladas
 echo Banco SQLite:     inicializado
 echo.
-echo Para iniciar a aplicacao, execute:
+echo Para abrir o painel principal, execute:
 echo.
-echo     iniciar.bat
+echo     iniciar_automacao_desktop.bat
+echo.
+echo O login inicial do Mercado Livre continua disponivel em:
+echo     01_abrir_login_mercado_livre.bat
+echo     02_salvar_sessao_mercado_livre.bat
 echo.
 echo Este script nao requer privilegios de administrador.
 echo.

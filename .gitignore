@@ -2,8 +2,17 @@
 .venv/
 __pycache__/
 .pytest_cache/
+.ruff_cache/
 *.pyc
+
+data/mercado_livre_storage.json
+data/chrome_login_profile/
+data/pinterest_browser/
+data/collected/
+data/runtime/
+data/ui_config.json
 data/*.db
+data/*.db-*
 data/images/originals/*
 data/pins/*
 data/logs/*
