@@ -1,47 +1,110 @@
-# Pinterest Automation
+# Automação Mercado Livre → Pinterest
 
-Projeto local em desenvolvimento para coletar produtos do Mercado Livre e, posteriormente, criar rascunhos no Pinterest.
+Pipeline local para coletar produtos do Hub de Afiliados do Mercado Livre e preparar Pins no Pinterest como rascunhos. A publicação final permanece sempre manual.
 
-## Estado atual
+## Painel desktop
 
-A coleta via navegador do Mercado Livre está validada em teste real com 3 produtos. O teste conseguiu capturar, para 3/3 produtos:
+A operação principal é feita pela interface local em Python:
 
-- URL do produto;
-- título;
-- descrição;
-- primeira imagem;
-- link de afiliado `https://meli.la/...` gerado pelo Hub de Afiliados.
+```bat
+iniciar_automacao_desktop.bat
+```
 
-A autenticação usa uma sessão persistente criada manualmente no Chrome e reutilizada pelo Playwright.
+O painel utiliza tema escuro e permite:
 
-O coletor ainda está limitado a 3 produtos nesta versão de teste. A próxima etapa é transformá-lo em coleta incremental persistente, com deduplicação e meta configurável (inicialmente 50/100+ produtos).
+- iniciar e interromper o coletor;
+- configurar meta, tentativas, posição inicial, scroll, headless e nova varredura;
+- iniciar e interromper o Pinterest;
+- configurar de 1 a 50 rascunhos, board e tempo para login;
+- acompanhar produtos, retries, fila e rascunhos;
+- visualizar etapa atual, progresso, último produto e onde a execução parou;
+- acompanhar os logs dos dois processos em tempo real;
+- abrir as pastas locais de dados e diagnóstico.
+
+As configurações do painel são preservadas em `data/ui_config.json`. Consulte [`README_INTERFACE.md`](README_INTERFACE.md).
+
+## Componentes
+
+| Arquivo | Responsabilidade |
+|---|---|
+| `automation_desktop.py` | Ponto de entrada do painel desktop. |
+| `desktop/` | Tela principal, componentes visuais, tema e serviços de processo. |
+| `runtime_status.py` | Snapshot atômico de progresso consumido pelo painel. |
+| `mercado_livre_session.py` | Salva o estado autenticado do Mercado Livre a partir do Chrome aberto por CDP. |
+| `mercado_livre_collector.py` | Coleta incremental, scroll progressivo, deduplicação, checkpoint e retomada. |
+| `pinterest_draft_creator.py` | Fila SQLite e criação de rascunhos pelo Pinterest web. |
+| `legacy_streamlit_app.py` | Interface Streamlit legada, mantida apenas como referência. |
+
+O coletor e o Pinterest continuam desacoplados. A comunicação ocorre pelo estoque `data/collected/coleta_produtos.json`.
+
+## Preparação no Windows
+
+1. Execute `preparar_ambiente.bat`.
+2. Execute `01_abrir_login_mercado_livre.bat`.
+3. Faça login manualmente e confirme que o Hub está acessível.
+4. Sem fechar esse Chrome, execute `02_salvar_sessao_mercado_livre.bat`.
+5. Abra `iniciar_automacao_desktop.bat`.
+
+O projeto não solicita nem armazena senhas. Sessões, perfis dos navegadores e dados operacionais são ignorados pelo Git.
+
+## Coletor Mercado Livre
+
+O coletor:
+
+- classifica o estado do Hub antes de coletar;
+- diferencia sessão expirada, página incorreta, carregamento, catálogo vazio, disponível e erro;
+- descobre URLs de catálogo e anúncios comuns;
+- canonicaliza URLs para deduplicação;
+- executa scroll progressivo na janela ou no container relevante;
+- salva produtos e checkpoint atomicamente;
+- retoma um produto interrompido;
+- reconhece catálogo concluído;
+- publica progresso em `data/runtime/collector_status.json`;
+- aceita todas as opções do painel também pela linha de comando.
+
+Consulte [`README_COLETOR.md`](README_COLETOR.md).
 
 ## Pinterest
 
-A automação de criação de rascunhos no Pinterest ainda não está integrada nesta versão. A API do Mercado Livre também não é usada pelo coletor validado.
+O criador de rascunhos:
 
-## Arquivos do teste Playwright
+- utiliza contexto persistente do navegador;
+- espera o login manual sem bloquear por `input()` no terminal;
+- aceita um limite configurável de **1 a 50** tentativas por execução;
+- rejeita qualquer configuração acima do limite absoluto de 50;
+- reutiliza o editor aberto depois de “Criar novo”;
+- permite selecionar uma pasta/board pelo nome;
+- preserva `DRAFT_SAVED` se “Criar novo” falhar;
+- publica progresso em `data/runtime/pinterest_status.json`;
+- não possui clique automático em **Publicar**.
 
-- `01_login_chrome.bat` — abre o Chrome com o perfil dedicado para login manual.
-- `02_salvar_sessao.bat` — salva o estado autenticado.
-- `03_testar_coleta_ml.bat` — executa a coleta de 3 produtos.
-- `test_coleta_ml.py` — coletor validado.
-- `salvar_sessao_ml.py` — persistência da sessão.
-- `README_TESTE.md` — instruções do teste.
+Execução manual equivalente:
 
-## Execução
+```bat
+.venv\Scripts\python.exe pinterest_draft_creator.py run --max-drafts 50 --board "Minha pasta"
+```
 
-1. Execute `preparar_ambiente.bat`.
-2. Execute `01_login_chrome.bat` e faça o login manualmente.
-3. Execute `02_salvar_sessao.bat`.
-4. Execute `03_testar_coleta_ml.bat`.
+Consulta da fila:
 
-Os dados do teste são gravados em `data/collected/` e os logs em `data/logs/`.
+```bat
+.venv\Scripts\python.exe pinterest_draft_creator.py status
+```
 
-## Requisitos
+## Testes
 
-- Windows;
-- Python 3.11+;
-- Google Chrome instalado;
-- conexão com a internet;
-- não requer privilégios de administrador.
+```bat
+.venv\Scripts\python.exe -m pytest -q
+```
+
+Os testes reais no Mercado Livre e Pinterest exigem as sessões autenticadas do usuário.
+
+## Dados locais
+
+- Sessão ML: `data/mercado_livre_storage.json`
+- Estoque: `data/collected/coleta_produtos.json`
+- Checkpoint: `data/collected/coleta_checkpoint.json`
+- Imagens: `data/collected/`
+- Progresso em tempo real: `data/runtime/`
+- Configuração da interface: `data/ui_config.json`
+- Logs e diagnósticos: `data/logs/`
+- Fila Pinterest: `data/pinterest_queue.db`

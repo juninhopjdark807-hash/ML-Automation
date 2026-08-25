@@ -28,7 +28,7 @@ echo 3. Entre no Hub de Afiliados e confirme que o catalogo esta visivel.
 echo 4. NAO feche o Chrome.
 echo.
 echo Depois execute:
-echo    02_salvar_sessao.bat
+echo    02_salvar_sessao_mercado_livre.bat
 
 echo.
 pause
